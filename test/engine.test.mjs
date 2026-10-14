@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { ContextEngine, classify, extractDigest, estimateTokens } from "../src/engine.mjs";
+import { createHarness } from "../src/harness.mjs";
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), "claude-ctx-test-"));
 const mk = (home = tmp(), config = {}) => new ContextEngine({ cwd: "/proj/demo", home, config });
@@ -124,4 +125,49 @@ test("addItem validates input", () => {
   assert.throws(() => e.addItem({ text: "  " }), /text is required/);
   assert.throws(() => e.addItem({ text: "x", kind: "bogus" }), /kind must be/);
   assert.equal(e.addItem({ text: "x", confidence: 7 }).confidence, 0.95);
+});
+
+test("harness wires hooks, ingests the stream, and compacts when asked", async () => {
+  const home = tmp();
+  const prior = mk(home);
+  prior.addItem({ text: "We decided to use Postgres for the orders database.", kind: "confirmed", confidence: 0.9, sessionId: "old" });
+  prior.save();
+
+  const calls = [];
+  const queryFn = ({ prompt, options }) =>
+    (async function* () {
+      calls.push({ prompt, resume: options.resume });
+      const base = { session_id: "sess-1", transcript_path: "", cwd: "/proj/demo" };
+      const hook = (ev, input) => options.hooks[ev][0].hooks[0]({ ...base, hook_event_name: ev, ...input });
+      yield { type: "system", subtype: "init", model: "m", session_id: "sess-1" };
+      if (prompt.startsWith("/compact")) {
+        await hook("PostCompact", { trigger: "manual", compact_summary: "summary" });
+        yield { type: "result", subtype: "success", total_cost_usd: 0, modelUsage: {}, session_id: "sess-1" };
+        return;
+      }
+      calls.at(-1).start = await hook("SessionStart", { source: options.resume ? "resume" : "startup" });
+      calls.at(-1).prompt_ctx = await hook("UserPromptSubmit", { prompt });
+      const ctxTool = options.mcpServers.ctx.instance._registeredTools?.ctx_compact;
+      if (prompt.includes("compact please")) await (ctxTool?.handler ?? ctxTool?.callback)({}, {});
+      yield { type: "assistant", parent_tool_use_id: null, session_id: "sess-1", message: { content: [{ type: "text", text: "We abandoned the Redis queue approach because it lost jobs." }], usage: { input_tokens: 10, cache_read_input_tokens: 990, output_tokens: 100 } } };
+      yield { type: "result", subtype: "success", total_cost_usd: 0.02, modelUsage: { m: { contextWindow: 200000 } }, session_id: "sess-1" };
+    })();
+
+  const h = createHarness({ cwd: "/proj/demo", engine: mk(home), queryFn });
+  for await (const _ of h.send("hello")) ;
+  assert.match(calls[0].start.hookSpecificOutput.additionalContext, /Postgres/, "session resume injected");
+  assert.equal(h.sessionId, "sess-1");
+  assert.deepEqual(h.status().session.contextTokens, 1100);
+  assert.equal(h.status().session.costUsd, 0.02);
+  assert.equal(h.status().items.rejected, 1, "assistant text ingested");
+
+  const seen = [];
+  for await (const m of h.send("compact please")) seen.push(m.type + (m.subtype ? ":" + m.subtype : ""));
+  assert.equal(calls[1].resume, "sess-1", "second turn resumes the session");
+  assert.ok(seen.includes("ctx:compacting"));
+  assert.match(calls[2].prompt, /^\/compact Preserve every decision/);
+  assert.equal(h.status().session.compactions, 1);
+
+  for await (const _ of h.send("next step")) ;
+  assert.match(calls[3].prompt_ctx.hookSpecificOutput.additionalContext, /Redis queue/, "digest re-injected after compaction");
 });
