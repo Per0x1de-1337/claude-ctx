@@ -90,6 +90,8 @@ const PITFALL_NEGATIVE = [
 // Dotted chain (segments of 2+ chars, so "e.g" and "i.e" don't count) or backtick code.
 const API_SYMBOL = [/\b[A-Za-z_][A-Za-z0-9_]+(?:\.[A-Za-z_][A-Za-z0-9_]+)+/, /`[\w./@:()-]+`/];
 
+const ALL_CLEAR = /\b(?:no|without|zero)\s+(?:errors?|failures?|crashes|exceptions?)\b/i; // "ran with no error" is not a pitfall
+
 const any = (s, patterns) => patterns.some((p) => p.test(s));
 
 export function classify(sentence) {
@@ -98,7 +100,7 @@ export function classify(sentence) {
   const linker = any(s, LINKERS);
   const strong = () => Math.min(CONFIDENCE_CAP, STRONG_BASE + (linker ? 0.1 : 0) + (s.length > 50 ? 0.05 : 0));
   if (any(s, REJECTED)) return { kind: "rejected", confidence: strong() };
-  if (any(s, PITFALL_NEGATIVE) && any(s, API_SYMBOL)) return { kind: "pitfall", confidence: strong() };
+  if (any(s, PITFALL_NEGATIVE) && any(s, API_SYMBOL) && !ALL_CLEAR.test(s)) return { kind: "pitfall", confidence: strong() };
   if (!any(s, SUPPRESS)) {
     if (any(s, CONFIRMED_STRONG)) return { kind: "confirmed", confidence: strong() };
     // Weak signals only count with a stated reason, and land exactly on the floor.

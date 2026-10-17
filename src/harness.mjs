@@ -31,6 +31,7 @@ export function createHarness({ cwd = process.cwd(), engine, config, sdkOptions 
   engine ??= new ContextEngine({ cwd, config });
   let sessionId = sdkOptions.resume;
   let model;
+  let awaitingUserPrompt = false;
 
   const ctxServer = createSdkMcpServer({
     name: "ctx",
@@ -63,8 +64,14 @@ export function createHarness({ cwd = process.cwd(), engine, config, sdkOptions 
   const inject = (event, ctx) => (ctx ? { hookSpecificOutput: { hookEventName: event, additionalContext: ctx } } : {});
   const ours = {
     SessionStart: async (i) => inject("SessionStart", engine.onSessionStart(i.session_id, i.source)),
-    // Slash commands are not conversation; don't assemble or ingest for them.
-    UserPromptSubmit: async (i) => (i.prompt.startsWith("/") ? {} : inject("UserPromptSubmit", engine.onPrompt(i.session_id, i.prompt))),
+    // Only the prompt the harness itself just sent is a user turn. Later
+    // UserPromptSubmit events in the same run are system-injected (a subagent's
+    // task prompt, a subagent hand-back, a background-task notification).
+    UserPromptSubmit: async (i) => {
+      if (!awaitingUserPrompt || i.agent_id || i.prompt.startsWith("/")) return {};
+      awaitingUserPrompt = false;
+      return inject("UserPromptSubmit", engine.onPrompt(i.session_id, i.prompt));
+    },
     PostCompact: async (i) => (engine.onCompacted(i.session_id, { summary: i.compact_summary }), {}),
   };
   const hooks = { ...sdkOptions.hooks };
@@ -79,16 +86,19 @@ export function createHarness({ cwd = process.cwd(), engine, config, sdkOptions 
   const canUseTool = ask && ((name, input, o) => (TOOL_NAMES.includes(name) ? { behavior: "allow", updatedInput: input } : ask(name, input, o)));
 
   async function* run(prompt) {
+    awaitingUserPrompt = true;
     const q = queryFn({
       prompt,
-      options: { ...sdkOptions, cwd, resume: sessionId, hooks, systemPrompt, mcpServers: { ...sdkOptions.mcpServers, ctx: ctxServer }, allowedTools: [...(sdkOptions.allowedTools || []), ...(ask ? [] : TOOL_NAMES)], ...(ask && { canUseTool }) },
+      // forwardSubagentText: without it the SDK sends only subagent tool calls, and their findings never reach the digest.
+      options: { forwardSubagentText: true, ...sdkOptions, cwd, resume: sessionId, hooks, systemPrompt, mcpServers: { ...sdkOptions.mcpServers, ctx: ctxServer }, allowedTools: [...(sdkOptions.allowedTools || []), ...(ask ? [] : TOOL_NAMES)], ...(ask && { canUseTool }) },
     });
     for await (const m of q) {
       if (m.session_id) sessionId = m.session_id;
       if (m.type === "system" && m.subtype === "init") model = m.model;
       if (m.type === "system" && m.subtype === "compact_boundary" && sessionId) engine.onCompacted(sessionId, { postTokens: m.compact_metadata?.post_tokens });
       if (m.type === "assistant") {
-        const said = (m.message?.content || []).filter((b) => b.type === "text").map((b) => b.text).join("\n");
+        // A subagent's report arrives as the input of its SubagentHandback call, not as a text block.
+        const said = (m.message?.content || []).map((b) => (b.type === "text" ? b.text : b.type === "tool_use" && b.name === "SubagentHandback" ? b.input?.message : "")).filter(Boolean).join("\n");
         engine.onAssistantText(sessionId, said, m.parent_tool_use_id ? "subagent" : "agent");
         if (!m.parent_tool_use_id) engine.onUsage(sessionId, m.message?.usage);
       }

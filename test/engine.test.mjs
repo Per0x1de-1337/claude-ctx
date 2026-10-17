@@ -19,6 +19,7 @@ test("classify: decisions, rejections, pitfalls, and what must not match", () =>
   assert.equal(classify("We should use Kafka here."), null, "weak signal without a reason");
   assert.equal(classify("We should use Kafka here because ordering across partitions matters to us.").confidence, 0.75);
   assert.equal(classify("The build finished and all files were written."), null);
+  assert.equal(classify("The command ran with no output and no error, so `denied.txt` should exist."), null, "all-clear is not a pitfall");
 });
 
 test("extractDigest ignores code blocks", () => {
@@ -149,6 +150,9 @@ test("harness wires hooks, ingests the stream, and compacts when asked", async (
       calls.at(-1).prompt_ctx = await hook("UserPromptSubmit", { prompt });
       const ctxTool = options.mcpServers.ctx.instance._registeredTools?.ctx_compact;
       if (prompt.includes("compact please")) await (ctxTool?.handler ?? ctxTool?.callback)({}, {});
+      await hook("UserPromptSubmit", { prompt: "subagent task prompt", agent_id: "a1" });
+      await hook("UserPromptSubmit", { prompt: '<agent-message from="a1">We decided to use Kafka for streaming.</agent-message>' });
+      yield { type: "assistant", parent_tool_use_id: "t1", session_id: "sess-1", message: { content: [{ type: "tool_use", name: "SubagentHandback", input: { message: "Calling fs.renameSync across devices fails with EXDEV." } }], usage: { input_tokens: 5 } } };
       yield { type: "assistant", parent_tool_use_id: null, session_id: "sess-1", message: { content: [{ type: "text", text: "We abandoned the Redis queue approach because it lost jobs." }], usage: { input_tokens: 10, cache_read_input_tokens: 990, output_tokens: 100 } } };
       yield { type: "result", subtype: "success", total_cost_usd: 0.02, modelUsage: { m: { contextWindow: 200000 } }, session_id: "sess-1" };
     })();
@@ -160,6 +164,9 @@ test("harness wires hooks, ingests the stream, and compacts when asked", async (
   assert.deepEqual(h.status().session.contextTokens, 1100);
   assert.equal(h.status().session.costUsd, 0.02);
   assert.equal(h.status().items.rejected, 1, "assistant text ingested");
+  assert.equal(h.engine.store.items.find((it) => it.kind === "pitfall")?.actor, "subagent", "subagent handback ingested");
+  assert.equal(h.status().session.turns, 1, "subagent task prompts and hand-backs are not user turns");
+  assert.equal(h.status().items.confirmed, 1, "hand-back prompt not ingested as user text");
 
   const seen = [];
   for await (const m of h.send("compact please")) seen.push(m.type + (m.subtype ? ":" + m.subtype : ""));
